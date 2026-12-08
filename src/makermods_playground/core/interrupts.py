@@ -21,7 +21,8 @@ def stop_on_signals(event: threading.Event, defaults_only: bool = False):
 
     The handler only appends to a list; a relay thread sets ``event``. Event.set() takes a lock, and a second signal
     arriving inside the first handler's set() would deadlock the main thread on that lock. If the relay cannot start,
-    the signals keep their own handling rather than fail the caller, whose cleanup may not have begun yet."""
+    ``event`` is set at once (the caller stops and cleans up) and the signals stay caught until the block ends, so none
+    can cut that cleanup short."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -40,15 +41,11 @@ def stop_on_signals(event: threading.Event, defaults_only: bool = False):
                 return
 
     try:
-        threading.Thread(target=relay, daemon=True, name="signal-relay").start()
-    except Exception as e:
-        _restore(previous)
-        log.error("SIGINT and SIGTERM keep their own handling: the signal relay did not start (%s)", e)
-        if caught:
+        try:
+            threading.Thread(target=relay, daemon=True, name="signal-relay").start()
+        except Exception as e:
+            log.error("stopping: the signal relay did not start (%s)", e)
             event.set()
-        yield
-        return
-    try:
         yield
     finally:
         over.set()

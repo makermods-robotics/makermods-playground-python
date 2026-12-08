@@ -79,16 +79,23 @@ def no_relay(monkeypatch):
         main_thread=threading.main_thread))
 
 
-def test_a_relay_that_cannot_start_leaves_the_signals_as_they_were(monkeypatch):
+@pytest.fixture
+def default_sigterm():
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    yield
+    signal.signal(signal.SIGTERM, previous)
+
+
+def test_a_relay_that_cannot_start_stops_at_once_and_keeps_the_signals_caught(monkeypatch, default_sigterm):
     no_relay(monkeypatch)
-    before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
-    ran = []
-    with stop_on_signals(threading.Event()):
-        ran.append({sig: signal.getsignal(sig) for sig in before})
-    assert ran == [before] and {sig: signal.getsignal(sig) for sig in before} == before
+    stop = threading.Event()
+    with stop_on_signals(stop):
+        assert stop.is_set()
+        signal.raise_signal(signal.SIGTERM)          # would end this process with Python's default
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
 
 
-def test_a_run_whose_signal_relay_cannot_start_still_ends_at_rest(monkeypatch):
+def test_a_run_whose_signal_relay_cannot_start_ends_at_rest_through_a_sigterm(monkeypatch, default_sigterm):
     from makermods_playground.core.config import Settings
     from makermods_playground.dream.runner import DreamRunner
 
@@ -96,8 +103,10 @@ def test_a_run_whose_signal_relay_cannot_start_still_ends_at_rest(monkeypatch):
     robot, _ = sim.sim_robot("metal", sides=("left", "right"), settings=Settings(record=False))
     robot.connect()
     robot.enable()                                    # already enabled when run() is called
+    home = robot.stop
+    robot.stop = lambda: (signal.raise_signal(signal.SIGTERM), home())[1]
     result = DreamRunner(robot, "x", settings=robot.settings,
-                         policy=sim.FakePolicy(robot, ("left", "right"))).run(timeout_s=2.0)
+                         policy=sim.FakePolicy(robot, ("left", "right"))).run(timeout_s=10.0)
     assert result.rest == {"left": True, "right": True}
     assert robot.states() == {"left": "connected", "right": "connected"}
     robot.disconnect()
