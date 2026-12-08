@@ -299,8 +299,9 @@ class Robot:
                     MOVE_TIME_FACTOR * max((abs(goals[s][i] - start[s][i]) for i in range(n)), default=0.0)
                     / min(speed, self.arms[s].config.max_velocity) for s, n in moved.items())
                 for side, goal in goals.items():
-                    if not self.arms[side].move_to(goal, speed=speed, wait=False):
-                        why = f"the {side} arm refused its targets"
+                    if not self.arms[side].move_to(goal, speed=speed, wait=False, cancel=cancel):
+                        stopped = cancel is not None and cancel.is_set()
+                        why = "stopped" if stopped else f"the {side} arm refused its targets"
                         break
             while not why:
                 why = self._move_fault(moved, cancel, feedback_max_age, tracking_limit)

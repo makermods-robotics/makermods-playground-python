@@ -193,10 +193,15 @@ class IKPool:
         try:
             for worker in self.workers.values():
                 worker.stop(deadline)
-        finally:                               # interrupted while waiting: none is left running
-            for worker in self.workers.values():
-                if worker.process.poll() is None:
-                    worker.process.kill()
+        finally:                               # interrupted while waiting: none is left running, or unreaped
+            running = [w for w in self.workers.values() if w.process.poll() is None]
+            for worker in running:
+                worker.process.kill()
+            for worker in running:
+                try:
+                    worker.process.wait(STOP_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 def main() -> None:

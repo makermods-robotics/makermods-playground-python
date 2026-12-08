@@ -746,3 +746,25 @@ def test_move_joints_with_nothing_to_move_or_too_many_joints():
     with pytest.raises(ValueError, match="joints, not 9"):
         robot.move_joints({"left": [0.0] * 9}, 0.5)
     robot.disconnect()
+
+
+def test_a_stop_between_the_arms_targets_reaches_neither_arm_afterwards():
+    robot, _ = sim.sim_robot("metal", sides=("left", "right"))
+    robot.connect()
+    robot.enable()
+    cancel = threading.Event()
+    accepted = {}
+    for side in robot.sides:
+        move_to = robot.arms[side].move_to
+
+        def tracked(q, *a, _m=move_to, _s=side, **k):
+            accepted[_s] = _m(q, *a, **k)
+            if _s == "left":
+                cancel.set()                         # the stop lands as the left arm takes its target
+            return accepted[_s]
+
+        robot.arms[side].move_to = tracked
+    assert robot.move_joints({s: np.radians(READY_DEG) for s in robot.sides}, 0.5, cancel) == "stopped"
+    assert accepted == {"left": True, "right": False}
+    assert robot.stop() == {"left": True, "right": True}
+    robot.disconnect()

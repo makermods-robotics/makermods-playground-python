@@ -2,9 +2,11 @@ import signal
 import subprocess
 import sys
 import threading
+import types
 
 import pytest
 
+from makermods_playground.core import interrupts
 from makermods_playground.core.interrupts import stop_on_signals
 
 SECOND_SIGNAL_WHILE_SETTING = """
@@ -63,3 +65,39 @@ def test_defaults_only_leaves_a_programs_own_handler_alone():
         assert heard == [1] and not stop.is_set()
     finally:
         signal.signal(signal.SIGINT, previous)
+
+
+class NoStart(threading.Thread):
+    def start(self):
+        raise RuntimeError("can't start new thread")
+
+
+def no_relay(monkeypatch):
+    monkeypatch.setattr(interrupts, "threading", types.SimpleNamespace(
+        Thread=NoStart, Event=threading.Event, current_thread=threading.current_thread,
+        main_thread=threading.main_thread))
+
+
+def test_a_relay_that_cannot_start_leaves_the_signals_as_they_were(monkeypatch):
+    no_relay(monkeypatch)
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    ran = []
+    with stop_on_signals(threading.Event()):
+        ran.append({sig: signal.getsignal(sig) for sig in before})
+    assert ran == [before] and {sig: signal.getsignal(sig) for sig in before} == before
+
+
+def test_a_run_whose_signal_relay_cannot_start_still_ends_at_rest(monkeypatch):
+    import sim
+    from makermods_playground.core.config import Settings
+    from makermods_playground.dream.runner import DreamRunner
+
+    no_relay(monkeypatch)
+    robot, _ = sim.sim_robot("metal", sides=("left", "right"), settings=Settings(record=False))
+    robot.connect()
+    robot.enable()                                    # already enabled when run() is called
+    result = DreamRunner(robot, "x", settings=robot.settings,
+                         policy=sim.FakePolicy(robot, ("left", "right"))).run(timeout_s=2.0)
+    assert result.rest == {"left": True, "right": True}
+    assert robot.states() == {"left": "connected", "right": "connected"}
+    robot.disconnect()

@@ -192,4 +192,4 @@ def test_closing_interrupted_leaves_no_worker_running(arms, monkeypatch):
     monkeypatch.setattr(ik_pool._Worker, "stop", interrupted)
     with pytest.raises(KeyboardInterrupt):
         pool.close()
-    assert exited(pool)
+    assert all(p.returncode is not None for p in pool.processes())     # killed and reaped, not left a zombie

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import signal
 import threading
 from contextlib import contextmanager
+
+log = logging.getLogger(__name__)
 
 RELAY_POLL_S = 0.02
 DEFAULTS = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SIG_DFL}
@@ -17,7 +20,8 @@ def stop_on_signals(event: threading.Event, defaults_only: bool = False):
     other code already handles is left to that handler.
 
     The handler only appends to a list; a relay thread sets ``event``. Event.set() takes a lock, and a second signal
-    arriving inside the first handler's set() would deadlock the main thread on that lock."""
+    arriving inside the first handler's set() would deadlock the main thread on that lock. If the relay cannot start,
+    the signals keep their own handling rather than fail the caller, whose cleanup may not have begun yet."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -37,6 +41,15 @@ def stop_on_signals(event: threading.Event, defaults_only: bool = False):
 
     try:
         threading.Thread(target=relay, daemon=True, name="signal-relay").start()
+    except Exception as e:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        log.error("SIGINT and SIGTERM keep their own handling: the signal relay did not start (%s)", e)
+        if caught:
+            event.set()
+        yield
+        return
+    try:
         yield
     finally:
         for sig, handler in previous.items():
