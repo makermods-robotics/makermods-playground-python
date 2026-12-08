@@ -27,6 +27,7 @@ SIDES = ("left", "right")
 CAMERAS = ("top", "left", "right")
 # SDK rig camera name -> robot camera name.
 RIG_CAMERAS = {"top": "top", "left_wrist": "left", "right_wrist": "right"}
+READY_JOINTS = 6
 
 
 class ConfigError(ValueError):
@@ -45,6 +46,8 @@ class Settings:
     request_timeout_ms: int = 60000   # one Dream API request
     record: bool = True               # write a recording per run
     recordings_dir: str = "recordings"
+    ik_workers: bool = True           # solve each arm's numpy IK in a worker process of its own
+    ready_pose_deg: Optional[list] = None   # joints 1-6 (deg) every arm moves to before the first request
 
     # (low, high) for each number; a value outside, or not finite, is refused.
     RANGES = {"servo_hz": (10, 200), "ease_in_s": (0, 5), "ease_out_s": (0, 2), "camera_max_age_s": (0.05, 10),
@@ -68,6 +71,12 @@ class Settings:
                 raise ConfigError(f"settings.{name} must be a number in [{low:g}, {high:g}], got {value!r}")
         if self.ik_solver not in ("numpy", "jax", "auto"):
             raise ConfigError("settings.ik_solver must be numpy, jax or auto")
+        if not isinstance(self.ik_workers, bool):
+            raise ConfigError(f"settings.ik_workers must be true or false, got {self.ik_workers!r}")
+        pose = self.ready_pose_deg
+        if pose is not None and not (isinstance(pose, (list, tuple)) and len(pose) == READY_JOINTS and all(
+                not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) for v in pose)):
+            raise ConfigError(f"settings.ready_pose_deg must be {READY_JOINTS} joint angles in degrees, got {pose!r}")
 
 
 @dataclass

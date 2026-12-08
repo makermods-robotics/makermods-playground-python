@@ -88,3 +88,20 @@ def test_missing_rig(tmp_path):
 def test_settings_refuse_values_that_would_disable_a_stop(key, value):
     with pytest.raises(ConfigError, match=key):
         Settings.from_dict({key: value})
+
+
+@pytest.mark.parametrize("raw, message", [
+    ({"ik_workers": "yes"}, "ik_workers must be true or false"),
+    ({"ready_pose_deg": [0, -55, 30]}, "ready_pose_deg must be 6 joint angles"),
+    ({"ready_pose_deg": [0, -55, 30, 0, 0, float("nan")]}, "ready_pose_deg must be 6 joint angles"),
+    ({"ready_pose_deg": [0, -55, 30, 0, 0, True]}, "ready_pose_deg must be 6 joint angles"),
+])
+def test_ik_worker_and_ready_pose_settings_are_checked(raw, message):
+    with pytest.raises(ConfigError, match=message):
+        Settings.from_dict(raw)
+    assert Settings.from_dict({"ready_pose_deg": [0, -55, 30, 0, 0, 0]}).ik_workers is True
+
+
+def test_settings_keep_their_positional_order():
+    settings = Settings(40.0, 0.6, 0.2, 1.0, 0.2, 12.0, "auto", 30000, False, "runs")
+    assert (settings.request_timeout_ms, settings.record, settings.recordings_dir) == (30000, False, "runs")
