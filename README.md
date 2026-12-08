@@ -5,6 +5,10 @@ top camera and a wrist camera per arm. Built on the public arm SDKs,
 [`metal-arm`](https://github.com/makermods-robotics/metal-arm-sdk) and
 [`maker-arm`](https://github.com/makermods-robotics/maker-arm-sdk), and on `dreamlabs-client` for the Dream API.
 
+[Maker Arm](https://www.makermods.ai/maker-arm) · [Buy Maker Arm](https://www.makermods.ai/maker-arm-buy) · [Metal Arm](https://www.makermods.ai/metal-arm) · [Buy Metal Arm](https://www.makermods.ai/metal-arm-buy)
+
+[First run](#first-run) · [MakerMods Lab](https://github.com/makermods-robotics/makermodslab) · [Discord](https://discord.gg/HpXj3ynhhF)
+
 Three layers:
 
 - **core**: a `Robot` (arms named `left` / `right`, cameras `top` / `left` / `right`), robot definition files, a
