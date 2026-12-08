@@ -1,3 +1,5 @@
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -114,3 +116,47 @@ def test_a_worker_never_runs_the_program_that_started_it(tmp_path):
         "pool.close()\n")
     subprocess.run([sys.executable, str(script)], check=True, timeout=120)
     assert marker.read_text() == "ran\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGSTOP")
+def test_a_worker_that_stops_reading_blocks_neither_solve_nor_close(arms):
+    iks, module, jobs = arms
+    pool = IKPool(iks, module.__name__)
+    for worker in pool.workers.values():
+        os.kill(worker.process.pid, signal.SIGSTOP)
+        worker.send("solve", (np.zeros(1_000_000),))              # more than the pipe holds
+    began = time.monotonic()
+    with pytest.raises(WorkerError, match="did not answer in time"):
+        pool.solve(jobs, timeout_s=0.3)
+    assert time.monotonic() - began < 1.0
+    began = time.monotonic()
+    pool.close()
+    assert time.monotonic() - began < ik_pool.STOP_TIMEOUT_S + 1.0
+    assert exited(pool)
+
+
+def test_a_solve_ends_once_cancelled(arms):
+    iks, module, jobs = arms
+    pool = IKPool(iks, module.__name__)
+    cancel = threading.Event()
+    cancel.set()
+    try:
+        with pytest.raises(WorkerError, match="cancelled"):
+            pool.solve(jobs, cancel=cancel)
+    finally:
+        pool.close()
+
+
+def test_a_worker_whose_threads_cannot_start_is_killed(monkeypatch):
+    started = []
+    popen = subprocess.Popen
+    monkeypatch.setattr(ik_pool.subprocess, "Popen", lambda *a, **k: started.append(popen(*a, **k)) or started[-1])
+
+    class NoThreads(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(ik_pool.threading, "Thread", NoThreads)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        ik_pool._Worker("left")
+    assert len(started) == 1 and started[0].wait(5.0) is not None

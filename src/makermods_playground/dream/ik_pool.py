@@ -7,7 +7,8 @@ SDK's 100 Hz control loops to about 20 Hz. A worker process solves with a GIL of
 Each worker is a fresh interpreter running this module (``python -m``), never a copy of the program that started it:
 multiprocessing's spawn would import that program's main module again in every worker, and a script that connects the
 robot at module level would connect it again there. Requests and replies are pickled frames over the worker's stdin
-and stdout; a worker leaves once its stdin closes, so it never outlives the program that started it.
+and stdout. A worker leaves once its stdin closes (after the solve it is on), so it outlives the program that started
+it by one solve at most; close() kills one that does not leave within STOP_TIMEOUT_S.
 """
 
 from __future__ import annotations
@@ -55,6 +56,9 @@ def _read_frame(stream) -> bytes:
 
 
 class _Worker:
+    """One worker process. Requests go out on a writer thread, so a worker that stops reading (a full pipe) never
+    blocks the caller: its deadline and cancel still apply, and stop() still kills it."""
+
     def __init__(self, side: str):
         self.side = side
         detach = ({"start_new_session": True} if os.name == "posix"
@@ -62,8 +66,15 @@ class _Worker:
         self.process = subprocess.Popen([sys.executable, "-m", __name__], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, **detach)
         self.replies: queue.Queue = queue.Queue()
+        self.outbox: queue.Queue = queue.Queue()
         self.next_id = 0
-        threading.Thread(target=self._receive, daemon=True, name=f"ik-worker-{side}").start()
+        self.write_error: Optional[str] = None
+        try:
+            for target, role in ((self._receive, "reader"), (self._send_all, "writer")):
+                threading.Thread(target=target, daemon=True, name=f"ik-worker-{side}-{role}").start()
+        except BaseException:
+            self._kill()
+            raise
 
     def _receive(self) -> None:
         try:
@@ -72,12 +83,24 @@ class _Worker:
         except Exception:
             self.replies.put(None)
 
+    def _send_all(self) -> None:
+        """Write each queued request; on None (stop()) close stdin, which the worker takes as its signal to leave."""
+        stream = self.process.stdin
+        try:
+            while (message := self.outbox.get()) is not None:
+                _write(stream, message)
+        except Exception as e:
+            self.write_error = f"{type(e).__name__}: {e}"
+            self.replies.put(None)
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
     def send(self, kind: str, payload) -> int:
         self.next_id += 1
-        try:
-            _write(self.process.stdin, (self.next_id, kind, payload))
-        except (OSError, ValueError) as e:
-            raise WorkerError(f"the {self.side} IK worker stopped") from e
+        self.outbox.put((self.next_id, kind, payload))
         return self.next_id
 
     def reply(self, request: int, deadline: float, cancel: Optional[threading.Event] = None):
@@ -94,7 +117,9 @@ class _Worker:
                 continue
             if message is None:
                 self.replies.put(None)
-                raise WorkerError(f"the {self.side} IK worker stopped (exit status {self.process.poll()})")
+                raise WorkerError(f"the {self.side} IK worker stopped ("
+                                  + (f"writing to it: {self.write_error}" if self.write_error else
+                                     f"exit status {self.process.poll()}") + ")")
             answered, ok, value = message
             if answered != request:
                 continue
@@ -102,19 +127,21 @@ class _Worker:
                 raise WorkerError(f"the {self.side} IK worker failed: {value}")
             return value
 
-    def stop(self) -> None:
+    def stop(self, deadline: Optional[float] = None) -> None:
+        """Ask the worker to leave; kill it if it has not by ``deadline`` (default: STOP_TIMEOUT_S from now)."""
+        self.outbox.put(None)
+        deadline = time.monotonic() + STOP_TIMEOUT_S if deadline is None else deadline
         try:
-            self.process.stdin.close()
-        except OSError:
-            pass
+            self.process.wait(max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:      # still solving, stuck, or its writer blocked on a full pipe
+            self._kill()
+
+    def _kill(self) -> None:
+        self.process.kill()
         try:
             self.process.wait(STOP_TIMEOUT_S)
-        except subprocess.TimeoutExpired:      # still solving, or stuck
-            self.process.kill()
-            try:
-                self.process.wait(STOP_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                pass
+        except subprocess.TimeoutExpired:
+            pass
 
 
 class IKPool:
@@ -125,23 +152,24 @@ class IKPool:
     def __init__(self, iks: dict, trajectory_ik_module: str, cancel: Optional[threading.Event] = None,
                  timeout_s: float = START_TIMEOUT_S):
         self.workers: dict[str, _Worker] = {}
+        deadline = time.monotonic() + timeout_s
         try:
             requests = {}
             for side, ik in iks.items():
                 self.workers[side] = _Worker(side)
                 requests[side] = self.workers[side].send("start", (ik, trajectory_ik_module))
-            deadline = time.monotonic() + timeout_s
             for side, request in requests.items():
                 self.workers[side].reply(request, deadline, cancel)
         except BaseException:
             self.close()
             raise
 
-    def solve(self, jobs: dict, timeout_s: float = SOLVE_TIMEOUT_S) -> dict:
-        """``jobs``: per arm, decode.solve()'s arguments after the IK and the module. The arms solve in parallel."""
-        requests = {side: self.workers[side].send("solve", args) for side, args in jobs.items()}
+    def solve(self, jobs: dict, timeout_s: float = SOLVE_TIMEOUT_S, cancel: Optional[threading.Event] = None) -> dict:
+        """``jobs``: per arm, decode.solve()'s arguments after the IK and the module. The arms solve in parallel.
+        Raises WorkerError after ``timeout_s`` or once ``cancel`` is set."""
         deadline = time.monotonic() + timeout_s
-        return {side: self.workers[side].reply(request, deadline) for side, request in requests.items()}
+        requests = {side: self.workers[side].send("solve", args) for side, args in jobs.items()}
+        return {side: self.workers[side].reply(request, deadline, cancel) for side, request in requests.items()}
 
     def processes(self) -> list:
         return [w.process for w in self.workers.values()]
@@ -149,7 +177,10 @@ class IKPool:
     def close(self) -> None:
         """Stop every worker: each leaves on its closed stdin, or is killed after STOP_TIMEOUT_S."""
         for worker in self.workers.values():
-            worker.stop()
+            worker.outbox.put(None)
+        deadline = time.monotonic() + STOP_TIMEOUT_S
+        for worker in self.workers.values():
+            worker.stop(deadline)
 
 
 def main() -> None:

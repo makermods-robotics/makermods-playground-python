@@ -114,7 +114,8 @@ finally:
 ```
 
 `DreamRunner.state()` is a live snapshot (phase, chunks, pacing, joints, events); `run(stop_event=...)` ends a run
-from another thread.
+from another thread. Called from the main thread, `run()` takes Ctrl-C as that stop: the run ends and the arms still
+return to rest (a program that installed its own SIGINT handler keeps it).
 
 ## Safety
 

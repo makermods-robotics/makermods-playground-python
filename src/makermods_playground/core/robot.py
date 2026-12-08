@@ -273,30 +273,34 @@ class Robot:
     def move_joints(self, targets: dict[str, np.ndarray], speed: float, cancel: Optional[threading.Event] = None,
                     feedback_max_age: float = math.inf, tracking_limit: float = math.inf) -> Optional[str]:
         """Move each arm of ``targets`` to those joints (rad, the leading joints; the rest, the gripper among them, stay
-        as commanded), the arms together, the fastest joint at ``speed`` rad/s. None once every arm is there (each
-        stiff joint that returns to rest within the profile's rest_arrived), else why the move stopped: ``cancel`` set, an arm not enabled,
-        joint feedback older than ``feedback_max_age`` s (checked before the first target too), a joint further than
-        ``tracking_limit`` rad from its command, a target refused, or the time the move should take run out. Every arm
-        of ``targets`` then holds where it is."""
-        goals = {}
+        as commanded), the arms together, the fastest joint at ``speed`` rad/s (at most the arm's max_velocity). None
+        once every arm is there (each stiff joint moved within the profile's rest_arrived), else why the move stopped:
+        ``cancel`` set, an arm not enabled, a moved joint without a reading or further than ``tracking_limit`` rad from
+        its command, joint feedback older than ``feedback_max_age`` s, a target refused, or the time the move should
+        take run out. These are checked before the first target too. Every arm of ``targets`` then holds where it is."""
+        if isinstance(speed, bool) or not (math.isfinite(speed) and speed > 0):
+            raise ValueError("speed must be a positive number of rad/s")
+        moved, goals = {}, {}
         for side, head in targets.items():
-            arm = self.arms[side]
             head = [float(v) for v in head]
-            goals[side] = head + [float(v) for v in arm.get_commanded_positions()[len(head):]]
-        why = self._move_fault(goals, cancel, feedback_max_age, tracking_limit)
-        if why:
-            return why
-        start = self.joint_positions()
-        distance = max(float(np.max(np.abs(np.asarray(goals[s]) - start[s]))) for s in goals)
-        deadline = time.monotonic() + MOVE_TIME_FACTOR * distance / speed + MOVE_TIME_GRACE_S
+            if not all(math.isfinite(v) for v in head):
+                raise ValueError(f"the {side} arm's targets are not all finite")
+            moved[side] = len(head)
+            goals[side] = head + [float(v) for v in self.arms[side].get_commanded_positions()[len(head):]]
         try:
-            for side, goal in goals.items():
-                if not self.arms[side].move_to(goal, speed=speed, wait=False):
-                    why = f"the {side} arm refused its targets"
-                    break
+            why = self._move_fault(moved, cancel, feedback_max_age, tracking_limit)
+            if not why:
+                start = self.joint_positions()
+                deadline = time.monotonic() + MOVE_TIME_GRACE_S + max(
+                    MOVE_TIME_FACTOR * max((abs(goals[s][i] - start[s][i]) for i in range(n)), default=0.0)
+                    / min(speed, self.arms[s].config.max_velocity) for s, n in moved.items())
+                for side, goal in goals.items():
+                    if not self.arms[side].move_to(goal, speed=speed, wait=False):
+                        why = f"the {side} arm refused its targets"
+                        break
             while not why:
-                why = self._move_fault(goals, cancel, feedback_max_age, tracking_limit)
-                if not why and all(self._arrived(side, goal) for side, goal in goals.items()):
+                why = self._move_fault(moved, cancel, feedback_max_age, tracking_limit)
+                if not why and all(self._arrived(side, goals[side], n) for side, n in moved.items()):
                     return None
                 if not why and time.monotonic() > deadline:
                     why = "not there in time"
@@ -307,28 +311,31 @@ class Robot:
         self._hold_each(goals)
         return why
 
-    def _move_fault(self, goals: dict, cancel, feedback_max_age: float, tracking_limit: float) -> Optional[str]:
+    def _move_fault(self, moved: dict, cancel, feedback_max_age: float, tracking_limit: float) -> Optional[str]:
+        """Why move_joints() must stop, or None. ``moved``: per arm, how many leading joints it moves."""
         if cancel is not None and cancel.is_set():
             return "stopped"
         ages = self.feedback_ages()
-        for side in goals:
+        for side, n in moved.items():
             arm = self.arms[side]
             if arm.state.value != "enabled":
                 return f"the {side} arm is {arm.state.value}" + (f": {arm.fault_reason}" if arm.fault_reason else "")
             if ages[side] > feedback_max_age:
                 return f"the {side} arm's joint feedback is {ages[side]:.2f} s old"
             commanded, measured = arm.get_commanded_positions(), arm.get_joint_positions()
-            for j, c, m in zip(arm.config.joints, commanded, measured):
-                if j.return_to_rest and abs(c - m) > tracking_limit:
+            for j, c, m in list(zip(arm.config.joints, commanded, measured))[:n]:
+                if not (math.isfinite(c) and math.isfinite(m)):
+                    return f"the {side} arm's {j.label} has no reading"
+                if abs(c - m) > tracking_limit:
                     return f"the {side} arm's {j.label} is {math.degrees(abs(c - m)):.0f} deg from its command"
         return None
 
-    def _arrived(self, side: str, goal) -> bool:
+    def _arrived(self, side: str, goal, moved: int) -> bool:
         arm = self.arms[side]
         cfg = arm.config
-        for j, g, p in zip(cfg.joints, goal, arm.get_joint_positions()):
+        for j, g, p in list(zip(cfg.joints, goal, arm.get_joint_positions()))[:moved]:
             g = min(j.hi - cfg.limit_margin, max(j.lo + cfg.limit_margin, g))
-            if j.return_to_rest and j.kp > 0 and not (math.isfinite(p) and abs(p - g) <= cfg.rest_arrived):
+            if j.kp > 0 and not (math.isfinite(p) and abs(p - g) <= cfg.rest_arrived):
                 return False
         return True
 

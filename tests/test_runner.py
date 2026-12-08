@@ -1,4 +1,6 @@
 import json
+import math
+import signal
 import threading
 import time
 
@@ -419,7 +421,7 @@ def test_without_workers_the_run_solves_in_its_own_process(monkeypatch):
 
 
 def test_a_stopped_worker_falls_back_to_this_process(monkeypatch):
-    def broken(self, jobs):
+    def broken(self, jobs, **kwargs):
         raise WorkerError("the left IK worker stopped")
 
     monkeypatch.setattr(IKPool, "solve", broken)
@@ -553,4 +555,117 @@ def test_a_move_that_stops_on_one_arm_holds_both():
     for side, q in robot.commanded_positions().items():
         np.testing.assert_allclose(q[:6], held[side][:6], atol=1e-6)
     assert robot.stop() == {"left": True, "right": True}
+    robot.disconnect()
+
+
+def test_a_move_refused_before_its_first_target_still_holds_every_arm():
+    robot, _ = sim.sim_robot("metal", sides=("left", "right"))
+    robot.connect()
+    robot.enable()
+    held = []
+    for side in robot.sides:
+        hold = robot.arms[side].hold_current_position
+        robot.arms[side].hold_current_position = lambda _h=hold, _s=side: (held.append(_s), _h())[1]
+    cancel = threading.Event()
+    cancel.set()
+    assert robot.move_joints({s: np.radians(READY_DEG) for s in robot.sides}, 0.5, cancel) == "stopped"
+    assert sorted(held) == ["left", "right"]
+    assert robot.stop() == {"left": True, "right": True}
+    robot.disconnect()
+
+
+def test_a_move_stops_on_a_moved_joint_without_a_reading_and_ignores_the_gripper():
+    robot, motors = sim.sim_robot("metal", sides=("left", "right"))
+    robot.connect()
+    robot.enable()
+    ready = {s: np.radians(READY_DEG) for s in robot.sides}
+    measured = robot.arms["left"].get_joint_positions
+    robot.arms["left"].get_joint_positions = lambda: [*measured()[:6], measured()[6] + 1.0]   # a gripper on an object
+    assert robot.move_joints(ready, 1.0, tracking_limit=math.radians(20)) is None
+    robot.arms["left"].get_joint_positions = lambda: [math.nan, *measured()[1:]]
+    assert "has no reading" in robot.move_joints({"left": np.zeros(6)}, 1.0)
+    robot.arms["left"].get_joint_positions = measured
+    assert robot.stop() == {"left": True, "right": True}
+    robot.disconnect()
+
+
+def test_a_move_faster_than_the_arm_allows_is_given_the_time_the_arm_takes():
+    robot, _ = sim.sim_robot("metal", sides=("left",))
+    robot.connect()
+    robot.enable()
+    robot.arms["left"].config.max_velocity = 0.3                  # 0.9 rad takes 3 s; at 100 rad/s it would be 0.01
+    target = np.asarray(robot.joint_positions()["left"][:6])
+    target[1] -= 0.9
+    assert robot.move_joints({"left": target}, 100.0) is None
+    assert robot.stop() == {"left": True}
+    robot.disconnect()
+
+
+def test_move_joints_refuses_a_target_or_speed_that_is_not_a_number():
+    robot, _ = sim.sim_robot("metal", sides=("left",))
+    robot.connect()
+    with pytest.raises(ValueError, match="not all finite"):
+        robot.move_joints({"left": [math.nan] * 6}, 0.5)
+    with pytest.raises(ValueError, match="speed"):
+        robot.move_joints({"left": [0.0] * 6}, 0.0)
+    robot.disconnect()
+
+
+def ctrl_c():
+    signal.raise_signal(signal.SIGINT)
+
+
+def test_ctrl_c_on_the_way_to_the_ready_pose_ends_the_start_and_brings_the_arms_home():
+    robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
+    checks = []
+    fault = robot._move_fault
+
+    def interrupted(*args):
+        checks.append(1)
+        if len(checks) == 20:
+            ctrl_c()
+        return fault(*args)
+
+    robot._move_fault = interrupted
+    result = DreamRunner(robot, "x", settings=robot.settings, policy=policy).run(timeout_s=10)
+    robot.disconnect()
+    assert "ready pose: stopped" in result.stop_reason and policy.calls == 0
+    assert result.rest == {"left": True, "right": True}
+    assert_home(robot, motors)
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_ctrl_c_between_the_start_and_the_run_still_ends_at_rest():
+    robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
+    runner = DreamRunner(robot, "x", settings=robot.settings, policy=policy)
+    start_recording = runner._start_recording
+    runner._start_recording = lambda: (ctrl_c(), start_recording())
+    result = runner.run(timeout_s=10)
+    robot.disconnect()
+    assert result.stop_reason == "stopped" and result.rest == {"left": True, "right": True}
+    assert_home(robot, motors)
+
+
+def test_ctrl_c_during_the_return_to_rest_does_not_cut_it_short():
+    robot, motors, policy = make()
+    stop = robot.stop
+    robot.stop = lambda: (ctrl_c(), stop())[1]
+    result = DreamRunner(robot, "x", settings=robot.settings, policy=policy).run(timeout_s=2.0)
+    robot.disconnect()
+    assert result.rest == {"left": True, "right": True}
+    assert_home(robot, motors)
+
+
+def test_no_ik_starts_here_once_the_run_is_ending(monkeypatch):
+    robot, _, policy = make()
+    runner = DreamRunner(robot, "x", settings=robot.settings, policy=policy)
+    solved = []
+    monkeypatch.setattr(runner_module.decode, "solve", lambda *a: (solved.append(a), runner.done.set())[0])
+    runner.iks = runner.numpy_iks = {"left": None, "right": None}
+    runner.warmed = {48}
+    jobs = {s: ({"eef_xyz": np.zeros((48, 3))},) for s in ("left", "right")}
+    assert runner._solve(jobs) is None and len(solved) == 1      # the second arm is not started
+    runner.warmed, solved[:] = None, []
+    runner.done.clear()
+    assert runner._solve(jobs) is None and len(solved) == 1
     robot.disconnect()

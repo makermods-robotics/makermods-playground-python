@@ -14,8 +14,10 @@ from __future__ import annotations
 import logging
 import math
 import queue
+import signal
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -60,6 +62,22 @@ def _pct(values, scale=1.0) -> dict:
         return {"p50": None, "p95": None, "max": None}
     return {k: round(float(v), 2) for k, v in (("p50", np.percentile(a, 50)), ("p95", np.percentile(a, 95)),
                                                 ("max", a.max()))}
+
+
+@contextmanager
+def _interrupt_sets(event: threading.Event):
+    """Until the block ends, SIGINT sets ``event`` instead of raising KeyboardInterrupt, where Python's own handler
+    would raise it (the main thread): Ctrl-C ends the run but never cuts its return to rest short. A program's own
+    handler is left as it is."""
+    if threading.current_thread() is not threading.main_thread() \
+            or signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+        yield
+        return
+    previous = signal.signal(signal.SIGINT, lambda *_: event.set())
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 @dataclass
@@ -131,11 +149,17 @@ class DreamRunner:
     def run(self, timeout_s: float, stop_event: Optional[threading.Event] = None, then: str = "rest") -> RunResult:
         """Enable (if needed), run the task until ``timeout_s``, ``stop_event``, a fault or the policy ends it, then
         ``then``: "rest" (home to the rest pose, see Robot.enable(), torque off) or "stay" (hold, torque on). Every
-        check runs before the arms are enabled; once they are, any error still ends the same way."""
+        check runs before the arms are enabled; once they are, any error still ends the same way. In the main thread
+        Ctrl-C sets ``stop_event`` for the whole call (see _interrupt_sets())."""
         if then not in ("rest", "stay"):
             raise ValueError("then must be rest or stay")
         stop_event = stop_event or threading.Event()
+        with _interrupt_sets(stop_event):
+            return self._run(timeout_s, stop_event, then)
+
+    def _run(self, timeout_s: float, stop_event: threading.Event, then: str) -> RunResult:
         self.timeout_s = timeout_s
+        reason, error, started, rest = "error", True, [], None
         self._set_phase("enabling")
         try:
             if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) \
@@ -181,9 +205,8 @@ class DreamRunner:
             if not isinstance(e, (Exception, KeyboardInterrupt)):
                 raise
             return RunResult(stop_reason=mask_secrets(f"start failed: {text}"), error=True, rest=rest)
-        self.started = time.monotonic()
-        reason, error, started, rest = "error", True, [], None
         try:
+            self.started = time.monotonic()
             self._start_recording()
             self.servo = Servo(self.robot, self.settings.servo_hz, self._sample, self._limit,
                                lambda now: self._check(now, stop_event), self._on_tick,
@@ -413,12 +436,16 @@ class DreamRunner:
         processes, or here without them. None once the run is ending: nothing more is solved here then."""
         module = self.robot.sdk.trajectory_ik
         compiled = {s for s, job in jobs.items() if self.warmed is not None and len(job[0]["eef_xyz"]) in self.warmed}
-        out = {s: decode.solve(self.iks[s], module, *jobs[s]) for s in compiled}
         numpy_jobs = {s: job for s, job in jobs.items() if s not in compiled}
+        out = {}
+        for side in compiled:
+            if self.done.is_set():
+                return None
+            out[side] = decode.solve(self.iks[side], module, *jobs[side])
         pool = self.pool
-        if numpy_jobs and pool is not None:
+        if numpy_jobs and pool is not None and not self.done.is_set():
             try:
-                return {**out, **pool.solve(numpy_jobs)}
+                return {**out, **pool.solve(numpy_jobs, cancel=self.done)}
             except WorkerError as e:
                 if self.done.is_set():
                     return None
@@ -429,9 +456,10 @@ class DreamRunner:
                 if mine:
                     pool.close()
                     self._event("system", f"the IK workers stopped ({e}); solving in this process")
-        if self.done.is_set():
-            return None
-        out.update({s: decode.solve(self.numpy_iks[s], module, *job) for s, job in numpy_jobs.items()})
+        for side, job in numpy_jobs.items():
+            if self.done.is_set():
+                return None
+            out[side] = decode.solve(self.numpy_iks[side], module, *job)
         return out
 
     def _install(self, request: dict, reply: dict) -> None:
