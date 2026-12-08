@@ -14,10 +14,8 @@ from __future__ import annotations
 import logging
 import math
 import queue
-import signal
 import threading
 import time
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +24,7 @@ from typing import Callable, Optional
 import numpy as np
 
 from ..core.config import Settings
+from ..core.interrupts import stop_on_signals
 from ..core.limits import LimitCounts, Limiter
 from ..core.mask import mask_secrets
 from ..core.recording import RunRecorder, new_folder
@@ -48,7 +47,6 @@ PUSH_PERIOD_S = 1.0 / POLICY_FRAME_HZ - 0.5 / CAMERA_HZ   # a camera tick is pus
 EVENTS_KEPT = 100
 FEEDBACK_SETTLE_S = 1.0       # after enable: the longest wait for every joint's feedback to come from the control loop
 READY_SPEED = 0.5             # rad/s of the fastest joint on the way to the ready pose
-SIGNAL_POLL_S = 0.02
 log = logging.getLogger(__name__)
 WARMING = "Dream Labs has no live serve for this model yet; try again later"
 
@@ -63,43 +61,6 @@ def _pct(values, scale=1.0) -> dict:
         return {"p50": None, "p95": None, "max": None}
     return {k: round(float(v), 2) for k, v in (("p50", np.percentile(a, 50)), ("p95", np.percentile(a, 95)),
                                                 ("max", a.max()))}
-
-
-@contextmanager
-def _signals_stop(event: threading.Event):
-    """Until the block ends, SIGINT and SIGTERM set ``event`` where Python's own handling would interrupt the run
-    (KeyboardInterrupt, or the process ending at once): the run ends but its return to rest is never cut short. Only in
-    the main thread, and only for a signal still on Python's default; a program's own handler is left as it is.
-
-    The handler only appends to a list and a relay thread sets ``event``: Event.set() takes a lock, and a second signal
-    landing while the first handler held it would deadlock the main thread."""
-    defaults = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SIG_DFL}
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    caught: list = []
-    previous = {sig: signal.signal(sig, lambda *_: caught.append(True))
-                for sig, default in defaults.items() if signal.getsignal(sig) is default}
-    if not previous:
-        yield
-        return
-    over = threading.Event()
-
-    def relay():
-        while not over.wait(SIGNAL_POLL_S):
-            if caught:
-                event.set()
-                return
-
-    try:
-        threading.Thread(target=relay, daemon=True, name="run-signals").start()
-        yield
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-        over.set()
-        if caught:
-            event.set()
 
 
 @dataclass
@@ -172,11 +133,11 @@ class DreamRunner:
         """Enable (if needed), run the task until ``timeout_s``, ``stop_event``, a fault or the policy ends it, then
         ``then``: "rest" (home to the rest pose, see Robot.enable(), torque off) or "stay" (hold, torque on). Every
         check runs before the arms are enabled; once they are, any error still ends the same way. In the main thread
-        SIGINT (Ctrl-C) and SIGTERM set ``stop_event`` for the whole call (see _signals_stop())."""
+        SIGINT (Ctrl-C) and SIGTERM set ``stop_event`` for the whole call, unless the program handles them itself."""
         if then not in ("rest", "stay"):
             raise ValueError("then must be rest or stay")
         stop_event = stop_event or threading.Event()
-        with _signals_stop(stop_event):
+        with stop_on_signals(stop_event, defaults_only=True):
             return self._run(timeout_s, stop_event, then)
 
     def _run(self, timeout_s: float, stop_event: threading.Event, then: str) -> RunResult:
@@ -209,15 +170,13 @@ class DreamRunner:
             text = "stopped" if isinstance(e, KeyboardInterrupt) else str(e)
             self._event("system", f"start failed: {text}" if isinstance(e, (ArmHeld, KeyboardInterrupt)) else
                         f"start failed: {type(e).__name__}: {e}")
-            self._set_phase("done")
-            rest = None
             try:
                 enabled = [s for s, state in self.robot.states().items() if state in ("enabled", "fault")]
                 if enabled:
                     self._freeze()
-                if then == "rest" and enabled:     # an arm never enabled here (refused, not reached) is left as it is
-                    rest = {s: ok for s, ok in self.robot.stop().items() if s in enabled}
+                    rest = self._wind_down(then, enabled)   # an arm never enabled here (refused, not reached) stays
             finally:
+                self._set_phase("done")
                 self._close_pool()
                 if self.policy is not None:
                     try:
@@ -680,10 +639,10 @@ class DreamRunner:
         except Exception as e:
             log.error("hold failed: %s", e)
 
-    def _wind_down(self, then: str) -> Optional[dict]:
-        """``then`` once the run is over: "rest" brings every arm home (Robot.stop(): the tool low and close to the base
-        first, then the joint return; an arm whose return is not verified keeps holding), "stay" keeps them holding.
-        Returns, for "rest", whether each arm's return was verified."""
+    def _wind_down(self, then: str, sides: Optional[list] = None) -> Optional[dict]:
+        """``then`` once the run is over: "rest" brings every enabled arm home (Robot.stop(): the tool low and close to
+        the base first, then the joint return; an arm whose return is not verified keeps holding), "stay" keeps them
+        holding. Returns, for "rest", whether the return of each arm (of ``sides``, else all) was verified."""
         if then != "rest":
             return None
         self._set_phase("returning")
@@ -692,6 +651,8 @@ class DreamRunner:
         except Exception as e:
             self._event("system", f"return to rest failed: {type(e).__name__}: {e}")
             rest = {s: state not in ("enabled", "fault") for s, state in self.robot.states().items()}
+        if sides is not None:
+            rest = {s: ok for s, ok in rest.items() if s in sides}
         for side, what in self.robot.retract_notes().items():
             self._event("system", f"{side} arm retract {what}; joint return from where it was")
         if not all(rest.values()):

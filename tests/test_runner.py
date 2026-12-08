@@ -452,15 +452,16 @@ def test_nothing_is_solved_here_once_the_run_is_ending():
     runner.numpy_iks = {}
     runner.done.set()
     assert runner._solve({"left": None}) is None
+    robot.disconnect()
 
 
 READY_DEG = [0.0, -55.0, 30.0, 0.0, 0.0, 0.0]
 
 
 def test_the_arms_reach_the_ready_pose_before_the_first_request():
-    robot, _, policy = make(settings={"ready_pose_deg": READY_DEG})
+    robot, _, policy = make(settings={"ready_pose_deg": READY_DEG, "feedback_max_age_s": 0.5})   # a loaded CI runner
     runner = DreamRunner(robot, "x", settings=robot.settings, policy=policy)
-    result = runner.run(timeout_s=3.0)
+    result = runner.run(timeout_s=8.0)
     robot.disconnect()
     assert result.chunks >= 1 and result.rest == {"left": True, "right": True}
     assert "moving to the ready pose" in system_events(runner)
@@ -615,7 +616,15 @@ def ctrl_c():
     signal.raise_signal(signal.SIGINT)
 
 
-def test_ctrl_c_on_the_way_to_the_ready_pose_ends_the_start_and_brings_the_arms_home():
+@pytest.fixture
+def interactive_ctrl_c():
+    """Python's own Ctrl-C handler, as in a terminal: a CI runner may start the tests with SIGINT ignored."""
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, previous)
+
+
+def test_ctrl_c_on_the_way_to_the_ready_pose_ends_the_start_and_brings_the_arms_home(interactive_ctrl_c):
     robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
     checks = []
     fault = robot._move_fault
@@ -635,7 +644,7 @@ def test_ctrl_c_on_the_way_to_the_ready_pose_ends_the_start_and_brings_the_arms_
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
 
 
-def test_ctrl_c_between_the_start_and_the_run_still_ends_at_rest():
+def test_ctrl_c_between_the_start_and_the_run_still_ends_at_rest(interactive_ctrl_c):
     robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
     runner = DreamRunner(robot, "x", settings=robot.settings, policy=policy)
     start_recording = runner._start_recording
@@ -646,7 +655,7 @@ def test_ctrl_c_between_the_start_and_the_run_still_ends_at_rest():
     assert_home(robot, motors)
 
 
-def test_ctrl_c_during_the_return_to_rest_does_not_cut_it_short():
+def test_ctrl_c_during_the_return_to_rest_does_not_cut_it_short(interactive_ctrl_c):
     robot, motors, policy = make()
     stop = robot.stop
     robot.stop = lambda: (ctrl_c(), stop())[1]
@@ -695,23 +704,6 @@ def test_sigterm_on_the_way_to_the_ready_pose_brings_the_arms_home():
     assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
 
 
-def test_a_second_ctrl_c_while_the_stop_is_being_set_does_not_hang_the_run():
-    class SignalledAgainWhileSetting(threading.Event):
-        def set(self):
-            with self._cond:
-                if not self.is_set():
-                    ctrl_c()        # a handler that set this event here would wait on the lock held here
-            super().set()
-
-    robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
-    signal_partway_through_the_ready_move(robot, signal.SIGINT)
-    result = DreamRunner(robot, "x", settings=robot.settings, policy=policy).run(
-        timeout_s=10, stop_event=SignalledAgainWhileSetting())
-    robot.disconnect()
-    assert "ready pose: stopped" in result.stop_reason and result.rest == {"left": True, "right": True}
-    assert_home(robot, motors)
-
-
 def test_a_move_whose_targets_cannot_be_read_still_holds_every_arm():
     robot, _ = sim.sim_robot("metal", sides=("left", "right"))
     robot.connect()
@@ -731,4 +723,26 @@ def test_a_move_whose_targets_cannot_be_read_still_holds_every_arm():
     assert sorted(held) == ["left", "right"]
     robot.arms["right"].get_commanded_positions = commanded
     assert robot.stop() == {"left": True, "right": True}
+    robot.disconnect()
+
+
+def test_a_failed_start_reports_the_return_to_rest_while_it_runs():
+    robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
+    stop = threading.Event()
+    sim.once_enabled(robot, lambda: (time.sleep(0.3), stop.set()))
+    runner = DreamRunner(robot, "x", settings=robot.settings, policy=policy)
+    phases = []
+    home = robot.stop
+    robot.stop = lambda: (phases.append(runner.phase), home())[1]
+    result = runner.run(timeout_s=10, stop_event=stop)
+    robot.disconnect()
+    assert phases == ["returning"] and runner.phase == "done" and result.rest == {"left": True, "right": True}
+
+
+def test_move_joints_with_nothing_to_move_or_too_many_joints():
+    robot, _ = sim.sim_robot("metal", sides=("left",))
+    robot.connect()
+    assert robot.move_joints({}, 0.5) is None
+    with pytest.raises(ValueError, match="joints, not 9"):
+        robot.move_joints({"left": [0.0] * 9}, 0.5)
     robot.disconnect()

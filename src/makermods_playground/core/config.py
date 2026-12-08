@@ -43,11 +43,11 @@ class Settings:
     feedback_max_age_s: float = 0.2   # joint feedback older than this is not an observation
     tracking_limit_deg: float = 12.0  # command vs measured gap (joints 1-6) that ends a run
     ik_solver: str = "auto"           # numpy | jax | auto (numpy): the SDK's trajectory IK; JAX only when named
-    ik_workers: bool = True           # solve each arm's numpy IK in a worker process of its own
-    ready_pose_deg: Optional[list] = None   # joints 1-6 (deg) every arm moves to before the first request
     request_timeout_ms: int = 60000   # one Dream API request
     record: bool = True               # write a recording per run
     recordings_dir: str = "recordings"
+    ik_workers: bool = True           # solve each arm's numpy IK in a worker process of its own
+    ready_pose_deg: Optional[list] = None   # joints 1-6 (deg) every arm moves to before the first request
 
     # (low, high) for each number; a value outside, or not finite, is refused.
     RANGES = {"servo_hz": (10, 200), "ease_in_s": (0, 5), "ease_out_s": (0, 2), "camera_max_age_s": (0.05, 10),

@@ -100,3 +100,8 @@ def test_ik_worker_and_ready_pose_settings_are_checked(raw, message):
     with pytest.raises(ConfigError, match=message):
         Settings.from_dict(raw)
     assert Settings.from_dict({"ready_pose_deg": [0, -55, 30, 0, 0, 0]}).ik_workers is True
+
+
+def test_settings_keep_their_positional_order():
+    settings = Settings(40.0, 0.6, 0.2, 1.0, 0.2, 12.0, "auto", 30000, False, "runs")
+    assert (settings.request_timeout_ms, settings.record, settings.recordings_dir) == (30000, False, "runs")

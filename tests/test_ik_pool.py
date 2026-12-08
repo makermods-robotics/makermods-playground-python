@@ -1,3 +1,4 @@
+import operator
 import os
 import signal
 import subprocess
@@ -39,6 +40,8 @@ def test_the_pool_solves_each_arm_as_this_process_does(arms):
     finally:
         pool.close()
     assert exited(pool)
+    assert sim.wait_until(lambda: all(w.process.stdin.closed and w.process.stdout.closed
+                                      for w in pool.workers.values()), 5.0)
     for side, job in jobs.items():
         here = decode.solve(iks[side], module, *job)
         np.testing.assert_allclose(solved[side].q, here.q, atol=1e-9)
@@ -160,3 +163,33 @@ def test_a_worker_whose_threads_cannot_start_is_killed(monkeypatch):
     with pytest.raises(RuntimeError, match="can't start new thread"):
         ik_pool._Worker("left")
     assert len(started) == 1 and started[0].wait(5.0) is not None
+
+
+class UnpicklesBadly:
+    def __reduce__(self):
+        return operator.truediv, (1, 0)
+
+
+def test_a_request_the_worker_cannot_unpickle_fails_at_once(arms):
+    iks, module, _ = arms
+    pool = IKPool(iks, module.__name__)
+    try:
+        began = time.monotonic()
+        with pytest.raises(WorkerError, match="ZeroDivisionError"):
+            pool.solve({"left": (UnpicklesBadly(),)}, timeout_s=20.0)
+        assert time.monotonic() - began < 5.0
+    finally:
+        pool.close()
+
+
+def test_closing_interrupted_leaves_no_worker_running(arms, monkeypatch):
+    iks, module, _ = arms
+    pool = IKPool(iks, module.__name__)
+
+    def interrupted(self, deadline=None):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ik_pool._Worker, "stop", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        pool.close()
+    assert exited(pool)

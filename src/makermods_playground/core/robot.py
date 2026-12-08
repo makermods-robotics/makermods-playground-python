@@ -284,6 +284,10 @@ class Robot:
         for side, head in heads.items():
             if not all(math.isfinite(v) for v in head):
                 raise ValueError(f"the {side} arm's targets are not all finite")
+            if len(head) > self.arms[side].config.n_joints:
+                raise ValueError(f"the {side} arm has {self.arms[side].config.n_joints} joints, not {len(head)}")
+        if not heads:
+            return None
         moved = {side: len(head) for side, head in heads.items()}
         try:
             goals = {side: head + [float(v) for v in self.arms[side].get_commanded_positions()[len(head):]]
@@ -304,7 +308,8 @@ class Robot:
                     return None
                 if not why and time.monotonic() > deadline:
                     why = "not there in time"
-                time.sleep(MOVE_POLL_S)
+                if not why:
+                    time.sleep(MOVE_POLL_S)
         except BaseException:
             self._hold_each(heads)
             raise

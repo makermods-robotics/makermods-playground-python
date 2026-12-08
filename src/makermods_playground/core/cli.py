@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import signal
 import sys
 import threading
 import time
@@ -15,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from . import config
+from .interrupts import stop_on_signals
 from .robot import Robot
 
 
@@ -55,15 +55,8 @@ def signals():
     it before connecting and keeps it until its cleanup is done, so a signal ends the motion but never interrupts the
     return to rest or the release."""
     stop = threading.Event()
-    if threading.current_thread() is not threading.main_thread():
+    with stop_on_signals(stop):
         yield stop
-        return
-    previous = {sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
-    try:
-        yield stop
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
 
 
 def wait(seconds, stop: threading.Event, robot=None) -> None:

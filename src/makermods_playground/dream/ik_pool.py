@@ -70,10 +70,17 @@ class _Worker:
         self.next_id = 0
         self.write_error: Optional[str] = None
         try:
-            for target, role in ((self._receive, "reader"), (self._send_all, "writer")):
-                threading.Thread(target=target, daemon=True, name=f"ik-worker-{side}-{role}").start()
+            threading.Thread(target=self._receive, daemon=True, name=f"ik-worker-{side}-reader").start()
         except BaseException:
             self._kill()
+            self.process.stdin.close()
+            self.process.stdout.close()
+            raise
+        try:
+            threading.Thread(target=self._send_all, daemon=True, name=f"ik-worker-{side}-writer").start()
+        except BaseException:
+            self._kill()                       # the reader sees the end of stdout and closes it
+            self.process.stdin.close()
             raise
 
     def _receive(self) -> None:
@@ -82,6 +89,8 @@ class _Worker:
                 self.replies.put(pickle.loads(_read_frame(self.process.stdout)))
         except Exception:
             self.replies.put(None)
+        finally:
+            self.process.stdout.close()
 
     def _send_all(self) -> None:
         """Write each queued request; on None (stop()) close stdin, which the worker takes as its signal to leave."""
@@ -121,6 +130,8 @@ class _Worker:
                                   + (f"writing to it: {self.write_error}" if self.write_error else
                                      f"exit status {self.process.poll()}") + ")")
             answered, ok, value = message
+            if answered == 0 and not ok:       # a request the worker could not even unpickle
+                raise WorkerError(f"the {self.side} IK worker failed: {value}")
             if answered != request:
                 continue
             if not ok:
@@ -179,14 +190,21 @@ class IKPool:
         for worker in self.workers.values():
             worker.outbox.put(None)
         deadline = time.monotonic() + STOP_TIMEOUT_S
-        for worker in self.workers.values():
-            worker.stop(deadline)
+        try:
+            for worker in self.workers.values():
+                worker.stop(deadline)
+        finally:                               # interrupted while waiting: none is left running
+            for worker in self.workers.values():
+                if worker.process.poll() is None:
+                    worker.process.kill()
 
 
 def main() -> None:
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    requests, replies = sys.stdin.buffer, sys.stdout.buffer
-    sys.stdout = sys.stderr      # a stray print must not land in a reply frame
+    requests = sys.stdin.buffer
+    replies = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())   # stray output, a native library's too, never lands in a frame
+    sys.stdout = sys.stderr
     ik = module = None
     while True:
         try:
@@ -206,7 +224,10 @@ def main() -> None:
                 answer = (request, False, f"unknown request {kind!r}")
         except Exception as e:
             answer = (request, False, f"{type(e).__name__}: {e}")
-        _write(replies, answer)
+        try:
+            _write(replies, answer)
+        except OSError:              # the program that started this worker is gone
+            return
 
 
 if __name__ == "__main__":
