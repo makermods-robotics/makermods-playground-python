@@ -669,3 +669,66 @@ def test_no_ik_starts_here_once_the_run_is_ending(monkeypatch):
     runner.done.clear()
     assert runner._solve(jobs) is None and len(solved) == 1
     robot.disconnect()
+
+
+def signal_partway_through_the_ready_move(robot, signum):
+    checks = []
+    fault = robot._move_fault
+
+    def check(*args):
+        checks.append(1)
+        if len(checks) == 20:
+            signal.raise_signal(signum)
+        return fault(*args)
+
+    robot._move_fault = check
+
+
+def test_sigterm_on_the_way_to_the_ready_pose_brings_the_arms_home():
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
+    signal_partway_through_the_ready_move(robot, signal.SIGTERM)
+    result = DreamRunner(robot, "x", settings=robot.settings, policy=policy).run(timeout_s=10)
+    robot.disconnect()
+    assert "ready pose: stopped" in result.stop_reason and result.rest == {"left": True, "right": True}
+    assert_home(robot, motors)
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+def test_a_second_ctrl_c_while_the_stop_is_being_set_does_not_hang_the_run():
+    class SignalledAgainWhileSetting(threading.Event):
+        def set(self):
+            with self._cond:
+                if not self.is_set():
+                    ctrl_c()        # a handler that set this event here would wait on the lock held here
+            super().set()
+
+    robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
+    signal_partway_through_the_ready_move(robot, signal.SIGINT)
+    result = DreamRunner(robot, "x", settings=robot.settings, policy=policy).run(
+        timeout_s=10, stop_event=SignalledAgainWhileSetting())
+    robot.disconnect()
+    assert "ready pose: stopped" in result.stop_reason and result.rest == {"left": True, "right": True}
+    assert_home(robot, motors)
+
+
+def test_a_move_whose_targets_cannot_be_read_still_holds_every_arm():
+    robot, _ = sim.sim_robot("metal", sides=("left", "right"))
+    robot.connect()
+    robot.enable()
+    held = []
+    for side in robot.sides:
+        hold = robot.arms[side].hold_current_position
+        robot.arms[side].hold_current_position = lambda _h=hold, _s=side: (held.append(_s), _h())[1]
+
+    def unreadable():
+        raise OSError("bus gone")
+
+    commanded = robot.arms["right"].get_commanded_positions
+    robot.arms["right"].get_commanded_positions = unreadable
+    with pytest.raises(OSError):
+        robot.move_joints({s: np.radians(READY_DEG) for s in robot.sides}, 0.5)
+    assert sorted(held) == ["left", "right"]
+    robot.arms["right"].get_commanded_positions = commanded
+    assert robot.stop() == {"left": True, "right": True}
+    robot.disconnect()

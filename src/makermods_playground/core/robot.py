@@ -280,14 +280,14 @@ class Robot:
         take run out. These are checked before the first target too. Every arm of ``targets`` then holds where it is."""
         if isinstance(speed, bool) or not (math.isfinite(speed) and speed > 0):
             raise ValueError("speed must be a positive number of rad/s")
-        moved, goals = {}, {}
-        for side, head in targets.items():
-            head = [float(v) for v in head]
+        heads = {side: [float(v) for v in head] for side, head in targets.items()}
+        for side, head in heads.items():
             if not all(math.isfinite(v) for v in head):
                 raise ValueError(f"the {side} arm's targets are not all finite")
-            moved[side] = len(head)
-            goals[side] = head + [float(v) for v in self.arms[side].get_commanded_positions()[len(head):]]
+        moved = {side: len(head) for side, head in heads.items()}
         try:
+            goals = {side: head + [float(v) for v in self.arms[side].get_commanded_positions()[len(head):]]
+                     for side, head in heads.items()}
             why = self._move_fault(moved, cancel, feedback_max_age, tracking_limit)
             if not why:
                 start = self.joint_positions()
@@ -306,9 +306,9 @@ class Robot:
                     why = "not there in time"
                 time.sleep(MOVE_POLL_S)
         except BaseException:
-            self._hold_each(goals)
+            self._hold_each(heads)
             raise
-        self._hold_each(goals)
+        self._hold_each(heads)
         return why
 
     def _move_fault(self, moved: dict, cancel, feedback_max_age: float, tracking_limit: float) -> Optional[str]:
