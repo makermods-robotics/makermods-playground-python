@@ -5,6 +5,7 @@ import threading
 import types
 
 import pytest
+import sim
 
 from makermods_playground.core import interrupts
 from makermods_playground.core.interrupts import stop_on_signals
@@ -88,7 +89,6 @@ def test_a_relay_that_cannot_start_leaves_the_signals_as_they_were(monkeypatch):
 
 
 def test_a_run_whose_signal_relay_cannot_start_still_ends_at_rest(monkeypatch):
-    import sim
     from makermods_playground.core.config import Settings
     from makermods_playground.dream.runner import DreamRunner
 
@@ -101,3 +101,15 @@ def test_a_run_whose_signal_relay_cannot_start_still_ends_at_rest(monkeypatch):
     assert result.rest == {"left": True, "right": True}
     assert robot.states() == {"left": "connected", "right": "connected"}
     robot.disconnect()
+
+
+def test_the_relay_is_done_before_the_handlers_come_back(monkeypatch):
+    order = []
+    stop = threading.Event()
+    real = signal.signal
+    monkeypatch.setattr(interrupts.signal, "signal", lambda sig, handler: (order.append(sig), real(sig, handler))[1])
+    with stop_on_signals(stop):
+        signal.raise_signal(signal.SIGTERM)
+        assert stop.wait(5)
+    assert order[-2:] == [signal.SIGTERM, signal.SIGINT]
+    assert sim.wait_until(lambda: not any(t.name == "signal-relay" for t in threading.enumerate()), 2.0)

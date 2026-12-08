@@ -693,8 +693,14 @@ def signal_partway_through_the_ready_move(robot, signum):
     robot._move_fault = check
 
 
-def test_sigterm_on_the_way_to_the_ready_pose_brings_the_arms_home():
-    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+@pytest.fixture
+def default_sigterm():
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    yield
+    signal.signal(signal.SIGTERM, previous)
+
+
+def test_sigterm_on_the_way_to_the_ready_pose_brings_the_arms_home(default_sigterm):
     robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
     signal_partway_through_the_ready_move(robot, signal.SIGTERM)
     result = DreamRunner(robot, "x", settings=robot.settings, policy=policy).run(timeout_s=10)

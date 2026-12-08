@@ -17,7 +17,7 @@ DEFAULTS = {signal.SIGINT: signal.default_int_handler, signal.SIGTERM: signal.SI
 def stop_on_signals(event: threading.Event, defaults_only: bool = False):
     """Until the block ends, SIGINT and SIGTERM set ``event`` instead of raising KeyboardInterrupt or ending the
     process. Only in the main thread, where Python runs signal handlers. With ``defaults_only``, a signal that some
-    other code already handles is left to that handler.
+    other code already handles is left to that handler; one held by a handler outside Python always is.
 
     The handler only appends to a list; a relay thread sets ``event``. Event.set() takes a lock, and a second signal
     arriving inside the first handler's set() would deadlock the main thread on that lock. If the relay cannot start,
@@ -27,7 +27,7 @@ def stop_on_signals(event: threading.Event, defaults_only: bool = False):
         return
     caught: list = []
     previous = {sig: signal.signal(sig, lambda *_: caught.append(True)) for sig, default in DEFAULTS.items()
-                if not defaults_only or signal.getsignal(sig) is default}
+                if signal.getsignal(sig) is not None and (not defaults_only or signal.getsignal(sig) is default)}
     if not previous:
         yield
         return
@@ -42,8 +42,7 @@ def stop_on_signals(event: threading.Event, defaults_only: bool = False):
     try:
         threading.Thread(target=relay, daemon=True, name="signal-relay").start()
     except Exception as e:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+        _restore(previous)
         log.error("SIGINT and SIGTERM keep their own handling: the signal relay did not start (%s)", e)
         if caught:
             event.set()
@@ -52,8 +51,14 @@ def stop_on_signals(event: threading.Event, defaults_only: bool = False):
     try:
         yield
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
         over.set()
         if caught:
             event.set()
+        _restore(previous)
+
+
+def _restore(previous: dict) -> None:
+    """SIGINT last: a Ctrl-C landing once its handler is back can raise, and must not leave another signal still
+    bound to this block's handler."""
+    for sig in sorted(previous, key=lambda s: s == signal.SIGINT):
+        signal.signal(sig, previous[sig])
