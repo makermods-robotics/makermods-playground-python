@@ -47,6 +47,9 @@ RETRACT_SETTLE_S = 2.0                    # after the line: the longest wait for
 RETRACT_STILL_S = 0.2                     # it has settled once no joint moved more than RETRACT_STILL in this long
 RETRACT_STILL = math.radians(0.3)
 AT_REST = "skipped: already at its rest pose"
+MOVE_TIME_FACTOR = 1.5                    # move_joints() gives up after 1.5x the time its distance takes, plus 2 s
+MOVE_TIME_GRACE_S = 2.0
+MOVE_POLL_S = 0.01
 
 
 class ArmHeld(Exception):
@@ -267,21 +270,74 @@ class Robot:
                 out[side] = np.clip(q, *self.limits(side))
         return out
 
-    def move_joints(self, targets: dict[str, np.ndarray], speed: float,
-                    cancel: Optional[threading.Event] = None) -> dict[str, bool]:
-        """Each arm of ``targets`` to those joints (rad, the leading joints; the rest, the gripper among them, stay as
-        commanded), the arms in parallel, the fastest joint at ``speed`` rad/s. True where the SDK confirms arrival;
-        ``cancel`` holds the arms where they are."""
-        arrived: dict[str, bool] = {}
-
-        def move(side: str) -> None:
+    def move_joints(self, targets: dict[str, np.ndarray], speed: float, cancel: Optional[threading.Event] = None,
+                    feedback_max_age: float = math.inf, tracking_limit: float = math.inf) -> Optional[str]:
+        """Move each arm of ``targets`` to those joints (rad, the leading joints; the rest, the gripper among them, stay
+        as commanded), the arms together, the fastest joint at ``speed`` rad/s. None once every arm is there (each
+        stiff joint that returns to rest within the profile's rest_arrived), else why the move stopped: ``cancel`` set, an arm not enabled,
+        joint feedback older than ``feedback_max_age`` s (checked before the first target too), a joint further than
+        ``tracking_limit`` rad from its command, a target refused, or the time the move should take run out. Every arm
+        of ``targets`` then holds where it is."""
+        goals = {}
+        for side, head in targets.items():
             arm = self.arms[side]
-            head = [float(v) for v in targets[side]]
-            goal = head + [float(v) for v in arm.get_commanded_positions()[len(head):]]
-            arrived[side] = bool(arm.move_to(goal, speed=speed, cancel=cancel))
+            head = [float(v) for v in head]
+            goals[side] = head + [float(v) for v in arm.get_commanded_positions()[len(head):]]
+        why = self._move_fault(goals, cancel, feedback_max_age, tracking_limit)
+        if why:
+            return why
+        start = self.joint_positions()
+        distance = max(float(np.max(np.abs(np.asarray(goals[s]) - start[s]))) for s in goals)
+        deadline = time.monotonic() + MOVE_TIME_FACTOR * distance / speed + MOVE_TIME_GRACE_S
+        try:
+            for side, goal in goals.items():
+                if not self.arms[side].move_to(goal, speed=speed, wait=False):
+                    why = f"the {side} arm refused its targets"
+                    break
+            while not why:
+                why = self._move_fault(goals, cancel, feedback_max_age, tracking_limit)
+                if not why and all(self._arrived(side, goal) for side, goal in goals.items()):
+                    return None
+                if not why and time.monotonic() > deadline:
+                    why = "not there in time"
+                time.sleep(MOVE_POLL_S)
+        except BaseException:
+            self._hold_each(goals)
+            raise
+        self._hold_each(goals)
+        return why
 
-        self._each(move, list(targets))
-        return arrived
+    def _move_fault(self, goals: dict, cancel, feedback_max_age: float, tracking_limit: float) -> Optional[str]:
+        if cancel is not None and cancel.is_set():
+            return "stopped"
+        ages = self.feedback_ages()
+        for side in goals:
+            arm = self.arms[side]
+            if arm.state.value != "enabled":
+                return f"the {side} arm is {arm.state.value}" + (f": {arm.fault_reason}" if arm.fault_reason else "")
+            if ages[side] > feedback_max_age:
+                return f"the {side} arm's joint feedback is {ages[side]:.2f} s old"
+            commanded, measured = arm.get_commanded_positions(), arm.get_joint_positions()
+            for j, c, m in zip(arm.config.joints, commanded, measured):
+                if j.return_to_rest and abs(c - m) > tracking_limit:
+                    return f"the {side} arm's {j.label} is {math.degrees(abs(c - m)):.0f} deg from its command"
+        return None
+
+    def _arrived(self, side: str, goal) -> bool:
+        arm = self.arms[side]
+        cfg = arm.config
+        for j, g, p in zip(cfg.joints, goal, arm.get_joint_positions()):
+            g = min(j.hi - cfg.limit_margin, max(j.lo + cfg.limit_margin, g))
+            if j.return_to_rest and j.kp > 0 and not (math.isfinite(p) and abs(p - g) <= cfg.rest_arrived):
+                return False
+        return True
+
+    def _hold_each(self, sides) -> None:
+        for side in sides:
+            try:
+                self.arms[side].hold_current_position()
+            except Exception as e:
+                log.error("%s: hold failed: %s", side, e)
 
     def hold(self) -> None:
         """Freeze every arm at its measured pose, torque on."""

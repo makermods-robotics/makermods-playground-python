@@ -1,8 +1,6 @@
 import json
-import math
 import threading
 import time
-from concurrent.futures.process import BrokenProcessPool
 
 import dream
 import numpy as np
@@ -11,7 +9,7 @@ import sim
 
 from makermods_playground.core.config import Settings
 from makermods_playground.dream import runner as runner_module
-from makermods_playground.dream.ik_pool import IKPool
+from makermods_playground.dream.ik_pool import IKPool, WorkerError
 from makermods_playground.dream.runner import WARMING, DreamRunner
 
 
@@ -400,27 +398,29 @@ def system_events(runner):
 def test_the_arms_solve_in_worker_processes():
     robot, _, policy = make()
     runner = DreamRunner(robot, "x", settings=robot.settings, policy=policy)
-    pooled = []
+    pools = []
     solve = runner._solve
-    runner._solve = lambda jobs: (pooled.append(runner.pool is not None), solve(jobs))[1]
+    runner._solve = lambda jobs: (pools.append(runner.pool), solve(jobs))[1]
     result = runner.run(timeout_s=8.0)
     robot.disconnect()
-    assert result.chunks >= 1 and pooled and all(pooled)
-    assert runner.pool is None                                  # closed once the run ended
-    assert not any("IK worker" in text for text in system_events(runner))
+    assert result.chunks >= 1 and pools and all(p is not None for p in pools)
+    assert runner.pool is None
+    assert sim.wait_until(lambda: all(p.poll() is not None for p in pools[0].processes()), 5.0)
+    assert not any("IK workers" in text for text in system_events(runner))
 
 
 def test_without_workers_the_run_solves_in_its_own_process(monkeypatch):
-    monkeypatch.setattr(runner_module, "IKPool", None)          # never constructed
+    started = []
+    monkeypatch.setattr(runner_module, "IKPool", lambda *a, **k: started.append(a))
     robot, _, policy = make(settings={"ik_workers": False})
     result = DreamRunner(robot, "x", settings=robot.settings, policy=policy).run(timeout_s=8.0)
     robot.disconnect()
-    assert result.chunks >= 1 and not result.error
+    assert result.chunks >= 1 and not result.error and started == []
 
 
-def test_a_stopped_worker_pool_falls_back_to_this_process(monkeypatch):
+def test_a_stopped_worker_falls_back_to_this_process(monkeypatch):
     def broken(self, jobs):
-        raise BrokenProcessPool("a worker died")
+        raise WorkerError("the left IK worker stopped")
 
     monkeypatch.setattr(IKPool, "solve", broken)
     robot, _, policy = make()
@@ -428,11 +428,11 @@ def test_a_stopped_worker_pool_falls_back_to_this_process(monkeypatch):
     result = runner.run(timeout_s=8.0)
     robot.disconnect()
     assert result.chunks >= 1 and not result.error and result.rest == {"left": True, "right": True}
-    assert sum("IK worker processes stopped" in text for text in system_events(runner)) == 1
+    assert sum("IK workers stopped" in text for text in system_events(runner)) == 1
 
 
-def test_a_pool_that_does_not_start_leaves_the_solve_here(monkeypatch):
-    def refused(iks, module):
+def test_workers_that_do_not_start_leave_the_solve_here(monkeypatch):
+    def refused(*args, **kwargs):
         raise OSError("no processes here")
 
     monkeypatch.setattr(runner_module, "IKPool", refused)
@@ -442,6 +442,14 @@ def test_a_pool_that_does_not_start_leaves_the_solve_here(monkeypatch):
     robot.disconnect()
     assert result.chunks >= 1 and not result.error
     assert any("did not start (OSError: no processes here)" in text for text in system_events(runner))
+
+
+def test_nothing_is_solved_here_once_the_run_is_ending():
+    robot, _, policy = make()
+    runner = DreamRunner(robot, "x", settings=robot.settings, policy=policy)
+    runner.numpy_iks = {}
+    runner.done.set()
+    assert runner._solve({"left": None}) is None
 
 
 READY_DEG = [0.0, -55.0, 30.0, 0.0, 0.0, 0.0]
@@ -458,7 +466,7 @@ def test_the_arms_reach_the_ready_pose_before_the_first_request():
     for side in ("left", "right"):
         first = policy.observations[0][side]["tool"]
         expected = robot.tool_pose(side, ready)
-        assert np.linalg.norm(first[:3, 3] - expected[:3, 3]) < 0.03   # the SDK's arrival: each joint within 2 deg
+        assert np.linalg.norm(first[:3, 3] - expected[:3, 3]) < 0.03   # the arrival: each joint within 2 deg
 
 
 def test_a_ready_pose_outside_the_limits_is_refused_before_anything_moves():
@@ -469,6 +477,12 @@ def test_a_ready_pose_outside_the_limits_is_refused_before_anything_moves():
     robot.disconnect()
 
 
+def assert_home(robot, motors, sides=("left", "right")):
+    for side in sides:
+        np.testing.assert_allclose(motors[side].positions[:6], sim.rest_pose("metal")[:6],
+                                   atol=robot.arms[side].config.rest_settle)
+
+
 def test_stopping_on_the_way_to_the_ready_pose_brings_the_arms_home():
     robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
     stop = threading.Event()
@@ -477,6 +491,66 @@ def test_stopping_on_the_way_to_the_ready_pose_brings_the_arms_home():
     robot.disconnect()
     assert result.error and "ready pose" in result.stop_reason and policy.calls == 0
     assert result.rest == {"left": True, "right": True}
-    for side in ("left", "right"):
-        assert math.isclose(motors[side].positions[1], sim.rest_pose("metal")[1],
-                            abs_tol=robot.arms[side].config.rest_settle)
+    assert_home(robot, motors)
+
+
+def test_an_interrupt_on_the_way_to_the_ready_pose_brings_the_arms_home():
+    robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
+    checks = []
+    fault = robot._move_fault
+
+    def interrupted(*args):
+        checks.append(1)
+        if len(checks) == 20:                        # partway through the move
+            raise KeyboardInterrupt
+        return fault(*args)
+
+    robot._move_fault = interrupted
+    result = DreamRunner(robot, "x", settings=robot.settings, policy=policy).run(timeout_s=10)
+    robot.disconnect()
+    assert result.stop_reason == "start failed: stopped" and result.error and policy.calls == 0
+    assert result.rest == {"left": True, "right": True}
+    assert_home(robot, motors)
+
+
+def test_the_arms_come_home_even_when_closing_the_policy_fails():
+    robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
+    stop = threading.Event()
+    sim.once_enabled(robot, stop.set)
+
+    def close():
+        raise RuntimeError("the session would not close")
+
+    policy.close = close
+    result = DreamRunner(robot, "x", settings=robot.settings, policy=policy).run(timeout_s=10, stop_event=stop)
+    robot.disconnect()
+    assert result.error and result.rest == {"left": True, "right": True}
+    assert_home(robot, motors)
+
+
+def test_no_ready_target_goes_out_on_stale_feedback():
+    robot, motors, policy = make(settings={"ready_pose_deg": READY_DEG})
+    robot.feedback_ages = lambda: {"left": 1.2, "right": 1.2}
+    goals = []
+    for side in robot.sides:
+        move_to = robot.arms[side].move_to
+        robot.arms[side].move_to = lambda q, *a, _m=move_to, **k: (goals.append(q), _m(q, *a, **k))[1]
+    result = DreamRunner(robot, "x", settings=robot.settings, policy=policy).run(timeout_s=10)
+    robot.disconnect()
+    assert "joint feedback is 1.20 s old" in result.stop_reason and policy.calls == 0
+    assert not any(np.allclose(np.asarray(q[:6]), np.radians(READY_DEG)) for q in goals)
+
+
+def test_a_move_that_stops_on_one_arm_holds_both():
+    robot, motors = sim.sim_robot("metal", sides=("left", "right"))
+    robot.connect()
+    robot.enable()
+    ready = {side: np.radians(READY_DEG) for side in robot.sides}
+    why = robot.move_joints(ready, 0.5, tracking_limit=1e-9)
+    assert "from its command" in why
+    held = robot.commanded_positions()
+    time.sleep(0.3)
+    for side, q in robot.commanded_positions().items():
+        np.testing.assert_allclose(q[:6], held[side][:6], atol=1e-6)
+    assert robot.stop() == {"left": True, "right": True}
+    robot.disconnect()

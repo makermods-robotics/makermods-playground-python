@@ -16,7 +16,6 @@ import math
 import queue
 import threading
 import time
-from concurrent.futures.process import BrokenProcessPool
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -32,7 +31,7 @@ from ..core.robot import ArmHeld
 from ..core.servo import Servo
 from . import decode
 from .client import DreamPolicy, retry_delay, starts_new_session
-from .ik_pool import IKPool
+from .ik_pool import IKPool, WorkerError
 from .scheduling import ACTION_HZ, Pacer, StreamSchedule
 
 RETRY_FIRST_CHUNK_S = 120.0   # how long the arms hold while a retryable refusal is asked again, before the first chunk
@@ -154,24 +153,34 @@ class DreamRunner:
                 raise ValueError(f"the model needs the {', '.join(missing)} camera(s); {self.robot.name} has "
                                  f"{', '.join(self.robot.cameras) or 'none'}")
             self._warm(stop_event)
-            self.pool = self._start_pool()
+            self.pool = self._start_pool(stop_event)
             if any(s != "enabled" for s in self.robot.states().values()):
                 self.robot.enable(cancel=stop_event)
             self._await_feedback(stop_event)
             if ready:
                 self._go_ready(ready, stop_event)
-        except Exception as e:
-            self._event("system", f"start failed: {e}" if isinstance(e, ArmHeld) else
+        except BaseException as e:
+            text = "stopped" if isinstance(e, KeyboardInterrupt) else str(e)
+            self._event("system", f"start failed: {text}" if isinstance(e, (ArmHeld, KeyboardInterrupt)) else
                         f"start failed: {type(e).__name__}: {e}")
             self._set_phase("done")
-            self._close_pool()
-            if self.policy is not None:
-                self.policy.close()
-            enabled = [s for s, state in self.robot.states().items() if state in ("enabled", "fault")]
             rest = None
-            if then == "rest" and enabled:     # an arm never enabled here (refused, not reached) is left as it is
-                rest = {s: ok for s, ok in self.robot.stop().items() if s in enabled}
-            return RunResult(stop_reason=mask_secrets(f"start failed: {e}"), error=True, rest=rest)
+            try:
+                enabled = [s for s, state in self.robot.states().items() if state in ("enabled", "fault")]
+                if enabled:
+                    self._freeze()
+                if then == "rest" and enabled:     # an arm never enabled here (refused, not reached) is left as it is
+                    rest = {s: ok for s, ok in self.robot.stop().items() if s in enabled}
+            finally:
+                self._close_pool()
+                if self.policy is not None:
+                    try:
+                        self.policy.close()
+                    except Exception as close_error:
+                        log.error("closing the policy failed: %s", close_error)
+            if not isinstance(e, (Exception, KeyboardInterrupt)):
+                raise
+            return RunResult(stop_reason=mask_secrets(f"start failed: {text}"), error=True, rest=rest)
         self.started = time.monotonic()
         reason, error, started, rest = "error", True, [], None
         try:
@@ -204,9 +213,11 @@ class DreamRunner:
                 self._event("system", f"run ended: {reason}")
                 for t in started:             # a thread that never started is not joined
                     t.join(timeout=2.0)
-                self._close_pool()
             finally:
-                rest = self._wind_down(then)
+                try:
+                    rest = self._wind_down(then)
+                finally:
+                    self._close_pool()
         elapsed = time.monotonic() - self.started
         ticks = self.servo.stats.ticks if self.servo else 0
         result = RunResult(
@@ -367,6 +378,8 @@ class DreamRunner:
             return None
         started = time.monotonic()
         per_key, timing = policy.act()
+        if self.done.is_set():
+            return None
         heads = decode.head_from_reply(per_key, self.sides)
         observed_ago = started - request["sampled_at"]
         rtt_s = max((timing.get("rtt_ms") or 0) / 1000 + observed_ago, time.monotonic() - request["sampled_at"])
@@ -386,6 +399,8 @@ class DreamRunner:
                 before = [q_from, q_from]
             jobs[side] = (heads[side], q_from, before, skip, cap)
         solved = self._solve(jobs)
+        if solved is None:
+            return None
         chunks = {s: np.column_stack([solved[s].q, robot.gripper_position(s, solved[s].grip)]) for s in self.sides}
         traces = {s: solved[s].trace for s in self.sides}
         self.ik_estimate = time.perf_counter() - ik_started
@@ -393,9 +408,9 @@ class DreamRunner:
         return {"chunks": chunks, "traces": traces, "heads": heads, "timing": timing, "cap": cap,
                 "session_id": getattr(policy, "session_id", None)}
 
-    def _solve(self, jobs: dict) -> dict:
+    def _solve(self, jobs: dict) -> Optional[dict]:
         """decode.solve() per arm: the JAX IK here for a chunk length it compiled, else the numpy IK in the worker
-        processes, or here without them."""
+        processes, or here without them. None once the run is ending: nothing more is solved here then."""
         module = self.robot.sdk.trajectory_ik
         compiled = {s for s, job in jobs.items() if self.warmed is not None and len(job[0]["eef_xyz"]) in self.warmed}
         out = {s: decode.solve(self.iks[s], module, *jobs[s]) for s in compiled}
@@ -404,10 +419,18 @@ class DreamRunner:
         if numpy_jobs and pool is not None:
             try:
                 return {**out, **pool.solve(numpy_jobs)}
-            except BrokenProcessPool as e:
-                self.pool = None
-                pool.close()
-                self._event("system", f"the IK worker processes stopped ({e}); solving in this process")
+            except WorkerError as e:
+                if self.done.is_set():
+                    return None
+                with self.lock:
+                    mine = self.pool is pool
+                    if mine:
+                        self.pool = None
+                if mine:
+                    pool.close()
+                    self._event("system", f"the IK workers stopped ({e}); solving in this process")
+        if self.done.is_set():
+            return None
         out.update({s: decode.solve(self.numpy_iks[s], module, *job) for s, job in numpy_jobs.items()})
         return out
 
@@ -564,18 +587,21 @@ class DreamRunner:
                 self.iks[side].warmup(rows)
         self.warmed = set(CHUNK_ROWS)
 
-    def _start_pool(self) -> Optional[IKPool]:
+    def _start_pool(self, stop_event: threading.Event) -> Optional[IKPool]:
+        """The IK workers, started before anything is enabled; None (solve here) without them."""
         if not self.settings.ik_workers or self.settings.ik_solver == "jax":
             return None
         try:
-            return IKPool(self.numpy_iks, self.robot.sdk.trajectory_ik.__name__)
+            return IKPool(self.numpy_iks, self.robot.sdk.trajectory_ik.__name__, cancel=stop_event)
         except Exception as e:
-            self._event("system", f"the IK worker processes did not start ({type(e).__name__}: {e}); solving in "
-                                  "this process")
+            if stop_event.is_set():
+                raise RuntimeError("cancelled while starting the IK workers") from e
+            self._event("system", f"the IK workers did not start ({type(e).__name__}: {e}); solving in this process")
             return None
 
     def _close_pool(self) -> None:
-        pool, self.pool = self.pool, None
+        with self.lock:
+            pool, self.pool = self.pool, None
         if pool is not None:
             pool.close()
 
@@ -592,12 +618,10 @@ class DreamRunner:
 
     def _go_ready(self, ready: dict, stop_event: threading.Event) -> None:
         self._event("system", "moving to the ready pose")
-        arrived = self.robot.move_joints(ready, READY_SPEED, cancel=stop_event)
-        if stop_event.is_set():
-            raise RuntimeError("stopped on the way to the ready pose")
-        missed = [side for side, ok in arrived.items() if not ok]
-        if missed:
-            raise RuntimeError(f"the {' and '.join(missed)} arm did not reach the ready pose")
+        why = self.robot.move_joints(ready, READY_SPEED, stop_event, self.settings.feedback_max_age_s,
+                                     math.radians(self.settings.tracking_limit_deg))
+        if why:
+            raise RuntimeError(f"on the way to the ready pose: {why}")
 
     def _freeze(self) -> None:
         """Every enabled arm holds its measured pose now (the SDK drops any target it was pursuing)."""
