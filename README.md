@@ -51,7 +51,15 @@ settings: {servo_hz: 40}                       # optional
 
 Settings are checked when the file loads (a value that is not a finite number in range is refused). `ik_solver: jax`
 uses the SDK's JAX trajectory IK (its `jax` extra), compiled for Dream1's chunk length before the arms are enabled;
-the default solves with numpy.
+the default solves with numpy, each arm in a worker process of its own. `ik_workers: false` solves in the run's own
+process instead, where the solve competes with the SDK's control loops: on a Jetson running two Metal arms that made
+each chunk's IK about ten times slower and the control loops drop from 100 Hz to about 20 Hz.
+
+`ready_pose_deg: [j1, j2, j3, j4, j5, j6]` moves every arm to those joints (degrees, the fastest joint at 0.5 rad/s,
+the gripper as it is) before the first request; without it a run starts where the arms are. At the Metal arm's folded
+rest pose the shoulder pan and wrist yaw axes line up, and the IK can answer a small sideways tool move by turning
+both by tens of degrees; `[0, -55, 30, 0, 0, 0]` holds its tool about 11 cm further out and a few centimetres higher than at rest,
+pointing forward and down, away from that alignment. Check that the move clears your workspace.
 
 `--arms left` and `--cameras top left` on `robot init` make reduced robots. With one robot defined, `--robot` can be
 left out.
@@ -122,7 +130,9 @@ from another thread.
   lets go); the run ends. Joint feedback older than 0.2 s, a camera without a fresh frame (judged on the monotonic
   clock), a joint lagging its command by more than 12°, a policy that has not answered within its retry window or
   the time limit end the run too. A reply that lands after its plan has passed is dropped and asked again.
-- **The first chunk ramps in** at 0.5 rad/s per joint; later chunks continue the motion the arms are on.
+- **The first chunk ramps in** at 0.5 rad/s per joint; later chunks continue the motion the arms are on. With a
+  `ready_pose_deg`, the arms move there first; a stop or a missed arrival on the way ends the run with the return to
+  rest.
 - The tool points come from the Dream IK spec; check them on your arm.
 
 ## Web page

@@ -267,6 +267,22 @@ class Robot:
                 out[side] = np.clip(q, *self.limits(side))
         return out
 
+    def move_joints(self, targets: dict[str, np.ndarray], speed: float,
+                    cancel: Optional[threading.Event] = None) -> dict[str, bool]:
+        """Each arm of ``targets`` to those joints (rad, the leading joints; the rest, the gripper among them, stay as
+        commanded), the arms in parallel, the fastest joint at ``speed`` rad/s. True where the SDK confirms arrival;
+        ``cancel`` holds the arms where they are."""
+        arrived: dict[str, bool] = {}
+
+        def move(side: str) -> None:
+            arm = self.arms[side]
+            head = [float(v) for v in targets[side]]
+            goal = head + [float(v) for v in arm.get_commanded_positions()[len(head):]]
+            arrived[side] = bool(arm.move_to(goal, speed=speed, cancel=cancel))
+
+        self._each(move, list(targets))
+        return arrived
+
     def hold(self) -> None:
         """Freeze every arm at its measured pose, torque on."""
         for arm in self.arms.values():
